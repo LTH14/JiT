@@ -7,17 +7,19 @@ from pathlib import Path
 
 import torch
 import torch.backends.cudnn as cudnn
-from torch.utils.tensorboard import SummaryWriter
+import wandb
 import torchvision.transforms as transforms
 import torchvision.datasets as datasets
 
 from util.crop import center_crop_arr
+from util.dataset import ImageDataset
 import util.misc as misc
 
 import copy
 from engine_jit import train_one_epoch, evaluate
 
 from denoiser import Denoiser
+from encoder import Encoder
 
 
 def get_args_parser():
@@ -29,6 +31,8 @@ def get_args_parser():
     parser.add_argument('--img_size', default=256, type=int, help='Image size')
     parser.add_argument('--attn_dropout', type=float, default=0.0, help='Attention dropout rate')
     parser.add_argument('--proj_dropout', type=float, default=0.0, help='Projection dropout rate')
+    parser.add_argument('--axes_dim', default='32,32', type=str, help='Axes dimension')
+    parser.add_argument('--pt_seq_len', default='16,16', type=str, help='Patch sequence length')
 
     # training
     parser.add_argument('--epochs', default=200, type=int)
@@ -48,7 +52,7 @@ def get_args_parser():
                         help='Weight decay (default: 0.0)')
     parser.add_argument('--ema_decay1', type=float, default=0.9999,
                         help='The first ema to track. Use the first ema for sampling by default.')
-    parser.add_argument('--ema_decay2', type=float, default=0.9996,
+    parser.add_argument('--ema_decay2', type=float, default=None,
                         help='The second ema to track')
     parser.add_argument('--P_mean', default=-0.8, type=float)
     parser.add_argument('--P_std', default=0.8, type=float)
@@ -88,6 +92,10 @@ def get_args_parser():
     # dataset
     parser.add_argument('--data_path', default='./data/imagenet', type=str,
                         help='Path to the dataset')
+    parser.add_argument('--val_data_path', default='./data/imagenet/val', type=str,
+                        help='Path to the validation dataset')
+    parser.add_argument('--ref_data_path', default='./data/imagenet/val_256', type=str,
+                        help='Path to the reference dataset')
     parser.add_argument('--class_num', default=1000, type=int)
 
     # checkpointing
@@ -109,6 +117,29 @@ def get_args_parser():
     parser.add_argument('--dist_url', default='env://',
                         help='URL used to set up distributed training')
 
+    # wandb
+    parser.add_argument('--wandb_project', default='JiT', type=str,
+                        help='Wandb project name')
+    parser.add_argument('--wandb_run_name', default='debug', type=str,
+                        help='Wandb run name')
+                
+    # encoder
+    parser.add_argument('--use_encoder', action='store_true',
+                        help='Use the encoder')
+    parser.add_argument('--encoder_type', default='qwen3vl', type=str,
+                        help='Type of the encoder')
+    parser.add_argument('--encoder_path', default='facebook/dinov2-base', type=str,
+                        help='Path to the encoder model')
+    parser.add_argument('--encoder_input_size', default=512, type=int,
+                        help='Input size of the encoder')
+    parser.add_argument('--noise_tau', default=0.8, type=float,
+                        help='Noise tau for the encoder')
+    parser.add_argument('--latents_len', default=256, type=int,
+                        help='Length of the latents')
+    parser.add_argument('--latents_dim', default=4096, type=int,
+                        help='Dimension of the latents')
+    parser.add_argument('--lpips_weight', default=0.0, type=float,
+                        help='Weight for the perceptual loss')
     return parser
 
 
@@ -129,12 +160,10 @@ def main(args):
     num_tasks = misc.get_world_size()
     global_rank = misc.get_rank()
 
-    # Set up TensorBoard logging (only on main process)
-    if global_rank == 0 and args.output_dir is not None:
+    # Set up wandb logging (only on main process)
+    if global_rank == 0 and not args.evaluate_gen:
         os.makedirs(args.output_dir, exist_ok=True)
-        log_writer = SummaryWriter(log_dir=args.output_dir)
-    else:
-        log_writer = None
+        wandb.init(project=args.wandb_project, name=args.wandb_run_name, config=vars(args), dir=args.output_dir)
 
     # Data augmentation transforms
     transform_train = transforms.Compose([
@@ -159,6 +188,23 @@ def main(args):
         drop_last=True
     )
 
+    # Eval dataset (validation set)
+    transform_eval = transforms.Compose([
+        transforms.Lambda(lambda img: center_crop_arr(img, args.img_size)),
+        transforms.PILToTensor()
+    ])
+    dataset_eval = ImageDataset(args.val_data_path, transform=transform_eval)
+    sampler_eval = torch.utils.data.DistributedSampler(
+        dataset_eval, num_replicas=num_tasks, rank=global_rank, shuffle=False
+    )
+    data_loader_eval = torch.utils.data.DataLoader(
+        dataset_eval, sampler=sampler_eval,
+        batch_size=args.gen_bsz,
+        num_workers=args.num_workers,
+        pin_memory=args.pin_mem,
+        drop_last=False
+    )
+
     torch._dynamo.config.cache_size_limit = 128
     torch._dynamo.config.optimize_ddp = False
 
@@ -170,6 +216,7 @@ def main(args):
     print("Number of trainable parameters: {:.6f}M".format(n_params / 1e6))
 
     model.to(device)
+    model.compile()
 
     eff_batch_size = args.batch_size * misc.get_world_size()
     if args.lr is None:  # only base_lr (blr) is specified
@@ -182,6 +229,13 @@ def main(args):
     model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu])
     model_without_ddp = model.module
 
+    # Create encoder
+    encoder = Encoder(encoder_type=args.encoder_type, encoder_path=args.encoder_path, encoder_input_size=args.encoder_input_size, noise_tau=args.noise_tau)
+    encoder.to(device)
+    encoder.compile()
+    encoder.requires_grad_(False)
+    encoder.eval()
+
     # Set up optimizer with weight decay adjustment for bias and norm layers
     param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
     optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
@@ -190,7 +244,7 @@ def main(args):
     # Resume from checkpoint if provided
     checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth") if args.resume else None
     if checkpoint_path and os.path.exists(checkpoint_path):
-        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
         model_without_ddp.load_state_dict(checkpoint['model'])
 
         ema_state_dict1 = checkpoint['model_ema1']
@@ -209,13 +263,13 @@ def main(args):
         model_without_ddp.ema_params2 = copy.deepcopy(list(model_without_ddp.parameters()))
         print("Training from scratch")
 
-    # Evaluate generation
+    # Evaluate reconstruction
     if args.evaluate_gen:
         print("Evaluating checkpoint at {} epoch".format(args.start_epoch))
         with torch.random.fork_rng():
             torch.manual_seed(seed)
             with torch.no_grad():
-                evaluate(model_without_ddp, args, 0, batch_size=args.gen_bsz, log_writer=log_writer)
+                evaluate(model_without_ddp, encoder, data_loader_eval, args, 0)
         return
 
     # Training loop
@@ -225,7 +279,7 @@ def main(args):
         if args.distributed:
             data_loader_train.sampler.set_epoch(epoch)
 
-        train_one_epoch(model, model_without_ddp, data_loader_train, optimizer, device, epoch, log_writer=log_writer, args=args)
+        train_one_epoch(model, model_without_ddp, encoder, data_loader_train, optimizer, device, epoch, args=args)
 
         # Save checkpoint periodically
         if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
@@ -249,11 +303,8 @@ def main(args):
         if args.online_eval and (epoch % args.eval_freq == 0 or epoch + 1 == args.epochs):
             torch.cuda.empty_cache()
             with torch.no_grad():
-                evaluate(model_without_ddp, args, epoch, batch_size=args.gen_bsz, log_writer=log_writer)
+                evaluate(model_without_ddp, encoder, data_loader_eval, args, epoch)
             torch.cuda.empty_cache()
-
-        if misc.is_main_process() and log_writer is not None:
-            log_writer.flush()
 
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))

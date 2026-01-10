@@ -63,8 +63,8 @@ class TimestepEmbedder(nn.Module):
         # https://github.com/openai/glide-text2im/blob/main/glide_text2im/nn.py
         half = dim // 2
         freqs = torch.exp(
-            -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half
-        ).to(device=t.device)
+            -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=t.device) / half
+        )
         args = t[:, None].float() * freqs[None]
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         if dim % 2:
@@ -220,7 +220,11 @@ class JiT(nn.Module):
         num_classes=1000,
         bottleneck_dim=128,
         in_context_len=32,
-        in_context_start=8
+        in_context_start=8,
+        latents_len=256,
+        latents_dim=4096,
+        axes_dim=[32, 32],
+        pt_seq_len=[16, 16],
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -232,6 +236,7 @@ class JiT(nn.Module):
         self.in_context_len = in_context_len
         self.in_context_start = in_context_start
         self.num_classes = num_classes
+        self.latents_len = latents_len
 
         # time and class embed
         self.t_embedder = TimestepEmbedder(hidden_size)
@@ -248,18 +253,26 @@ class JiT(nn.Module):
         if self.in_context_len > 0:
             self.in_context_posemb = nn.Parameter(torch.zeros(1, self.in_context_len, hidden_size), requires_grad=True)
             torch.nn.init.normal_(self.in_context_posemb, std=.02)
+        
+        # latents embed
+        self.use_encoder = latents_len > 0
+        if self.use_encoder:
+            self.latents_embed = nn.Sequential(
+                RMSNorm(latents_dim, eps=1e-6),
+                nn.Linear(latents_dim, hidden_size * 3),
+                nn.SiLU(),
+                nn.Linear(hidden_size * 3, hidden_size),
+            )
 
         # rope
-        half_head_dim = hidden_size // num_heads // 2
-        hw_seq_len = input_size // patch_size
         self.feat_rope = VisionRotaryEmbeddingFast(
-            dim=half_head_dim,
-            pt_seq_len=hw_seq_len,
+            axes_dim=axes_dim,
+            pt_seq_len=pt_seq_len,
             num_cls_token=0
         )
         self.feat_rope_incontext = VisionRotaryEmbeddingFast(
-            dim=half_head_dim,
-            pt_seq_len=hw_seq_len,
+            axes_dim=axes_dim,
+            pt_seq_len=pt_seq_len,
             num_cls_token=self.in_context_len
         )
 
@@ -302,6 +315,10 @@ class JiT(nn.Module):
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
 
+        if self.use_encoder:
+            nn.init.normal_(self.latents_embed[1].weight, std=0.02)
+            nn.init.normal_(self.latents_embed[3].weight, std=0.02)
+
         # Zero-out adaLN modulation layers:
         for block in self.blocks:
             nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
@@ -328,11 +345,12 @@ class JiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def forward(self, x, t, y):
+    def forward(self, x, t, y, latents):
         """
         x: (N, C, H, W)
         t: (N,)
         y: (N,)
+        latents: (N, L, D)
         """
         # class and time embeddings
         t_emb = self.t_embedder(t)
@@ -343,6 +361,11 @@ class JiT(nn.Module):
         x = self.x_embedder(x)
         x += self.pos_embed
 
+        # concatenate latents
+        if self.use_encoder:
+            latents = self.latents_embed(latents)
+            x = torch.cat([latents, x], dim=1)
+
         for i, block in enumerate(self.blocks):
             # in-context
             if self.in_context_len > 0 and i == self.in_context_start:
@@ -351,7 +374,7 @@ class JiT(nn.Module):
                 x = torch.cat([in_context_tokens, x], dim=1)
             x = block(x, c, self.feat_rope if i < self.in_context_start else self.feat_rope_incontext)
 
-        x = x[:, self.in_context_len:]
+        x = x[:, self.in_context_len + self.latents_len:]
 
         x = self.final_layer(x, c)
         output = self.unpatchify(x, self.patch_size)

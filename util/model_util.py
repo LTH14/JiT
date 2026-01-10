@@ -86,52 +86,68 @@ class VisionRotaryEmbedding(nn.Module):
 class VisionRotaryEmbeddingFast(nn.Module):
     def __init__(
         self,
-        dim,
-        pt_seq_len=16,
+        axes_dim,
+        pt_seq_len=[16, 16],
         ft_seq_len=None,
-        custom_freqs = None,
-        freqs_for = 'lang',
-        theta = 10000,
-        max_freq = 10,
-        num_freqs = 1,
-        num_cls_token = 0
+        custom_freqs=None,
+        freqs_for='lang',
+        theta=10000,
+        max_freq=10,
+        num_freqs=1,
+        num_cls_token=0
     ):
         super().__init__()
-        if custom_freqs:
-            freqs = custom_freqs
-        elif freqs_for == 'lang':
-            freqs = 1. / (theta ** (torch.arange(0, dim, 2)[:(dim // 2)].float() / dim))
-        elif freqs_for == 'pixel':
-            freqs = torch.linspace(1., max_freq / 2, dim // 2) * pi
-        elif freqs_for == 'constant':
-            freqs = torch.ones(num_freqs).float()
-        else:
-            raise ValueError(f'unknown modality {freqs_for}')
-
-        if ft_seq_len is None: ft_seq_len = pt_seq_len
-        t = torch.arange(ft_seq_len) / ft_seq_len * pt_seq_len
-
-        freqs = torch.einsum('..., f -> ... f', t, freqs)
-        freqs = repeat(freqs, '... n -> ... (n r)', r = 2)
-        freqs = broadcat((freqs[:, None, :], freqs[None, :, :]), dim = -1)
-
+        
+        # Normalize to list for N-D support (int -> 2D square for backward compatibility)
+        if isinstance(pt_seq_len, int):
+            pt_seq_len = [pt_seq_len, pt_seq_len]
+        if ft_seq_len is None:
+            ft_seq_len = list(pt_seq_len)
+        elif isinstance(ft_seq_len, int):
+            ft_seq_len = [ft_seq_len, ft_seq_len]
+        
+        n_axes = len(pt_seq_len)
+        assert len(ft_seq_len) == n_axes, "pt_seq_len and ft_seq_len must have same length"
+        
+        # Compute per-axis frequencies
+        axis_freqs_list = []
+        for ax_dim, pt_len, ft_len in zip(axes_dim, pt_seq_len, ft_seq_len):
+            if custom_freqs is not None:
+                freqs = custom_freqs
+            elif freqs_for == 'lang':
+                freqs = 1. / (theta ** (torch.arange(0, ax_dim, 2, device='cuda')[:(ax_dim // 2)].float() / ax_dim))
+            elif freqs_for == 'pixel':
+                freqs = torch.linspace(1., max_freq / 2, ax_dim // 2, device='cuda') * pi
+            elif freqs_for == 'constant':
+                freqs = torch.ones(num_freqs, device='cuda').float()
+            else:
+                raise ValueError(f'unknown modality {freqs_for}')
+            
+            t = torch.arange(ft_len, device='cuda').float() / ft_len * pt_len
+            ax_freqs = torch.einsum('n,d->nd', t, freqs)
+            ax_freqs = repeat(ax_freqs, 'n d -> n (d r)', r=2)
+            axis_freqs_list.append(ax_freqs)
+        
+        # Create N-D positional grid and gather frequencies
+        grids = torch.meshgrid(*[torch.arange(f.shape[0], device='cuda') for f in axis_freqs_list], indexing='ij')
+        gathered = [axis_freqs_list[i][grids[i].flatten()] for i in range(n_axes)]
+        freqs_flat = torch.cat(gathered, dim=-1)
+        
+        cos_img = freqs_flat.cos()
+        sin_img = freqs_flat.sin()
+        
         if num_cls_token > 0:
-            freqs_flat = freqs.view(-1, freqs.shape[-1])  # [N_img, D]
-            cos_img = freqs_flat.cos()
-            sin_img = freqs_flat.sin()
-
-            # prepend in-context cls token
             N_img, D = cos_img.shape
             cos_pad = torch.ones(num_cls_token, D, dtype=cos_img.dtype, device=cos_img.device)
             sin_pad = torch.zeros(num_cls_token, D, dtype=sin_img.dtype, device=sin_img.device)
-
-            self.freqs_cos = torch.cat([cos_pad, cos_img], dim=0).cuda()  # [N_cls+N_img, D]
-            self.freqs_sin = torch.cat([sin_pad, sin_img], dim=0).cuda()
+            self.freqs_cos = torch.cat([cos_pad, cos_img], dim=0)
+            self.freqs_sin = torch.cat([sin_pad, sin_img], dim=0)
         else:
-            self.freqs_cos = freqs.cos().view(-1, freqs.shape[-1]).cuda()
-            self.freqs_sin = freqs.sin().view(-1, freqs.shape[-1]).cuda()
+            self.freqs_cos = cos_img
+            self.freqs_sin = sin_img
 
-    def forward(self, t): return  t * self.freqs_cos + rotate_half(t) * self.freqs_sin
+    def forward(self, t):
+        return t * self.freqs_cos + rotate_half(t) * self.freqs_sin
 
 
 class RMSNorm(nn.Module):

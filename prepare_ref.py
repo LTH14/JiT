@@ -22,7 +22,7 @@ def main():
     ])
 
     dataset_train = datasets.ImageFolder(
-        os.path.join(args.data_path, 'train'),
+        os.path.join(args.data_path, 'val'),
         transform=transform_train
     )
 

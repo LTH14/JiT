@@ -6,14 +6,17 @@ import shutil
 import torch
 import numpy as np
 import cv2
+import wandb
 
+from util.lpips import LPIPS
 import util.misc as misc
 import util.lr_sched as lr_sched
 import torch_fidelity
 import copy
+from torchmetrics.functional.image import structural_similarity_index_measure
 
 
-def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, log_writer=None, args=None):
+def train_one_epoch(model, model_without_ddp, encoder, data_loader, optimizer, device, epoch, args=None):
     model.train(True)
     metric_logger = misc.MetricLogger(delimiter="  ")
     metric_logger.add_meter('lr', misc.SmoothedValue(window_size=1, fmt='{value:.6f}'))
@@ -22,22 +25,39 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
 
     optimizer.zero_grad()
 
-    if log_writer is not None:
-        print('log_dir: {}'.format(log_writer.log_dir))
+    # prof = torch.profiler.profile(
+    #     schedule=torch.profiler.schedule(wait=10, warmup=10, active=10),
+    #     on_trace_ready=torch.profiler.tensorboard_trace_handler("./logs/debug"),
+    #     record_shapes=True,
+    #     profile_memory=True,
+    #     with_stack=True,
+    # )
+    # prof.start()
 
     for data_iter_step, (x, labels) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
+        # prof.step()
         # per iteration (instead of per epoch) lr scheduler
         lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
 
-        # normalize image to [-1, 1]
         x = x.to(device, non_blocking=True).to(torch.float32).div_(255)
+        if args.use_encoder:
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                with torch.no_grad():
+                    latents = encoder(x)
+        else:
+            latents = None
+
+        # normalize image to [-1, 1]
         x = x * 2.0 - 1.0
         labels = labels.to(device, non_blocking=True)
 
         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-            loss = model(x, labels)
+            l2_loss, lpips_loss = model(x, labels, latents)
 
+        loss = l2_loss + args.lpips_weight * lpips_loss
         loss_value = loss.item()
+        l2_loss_value = l2_loss.item()
+        lpips_loss_value = lpips_loss.item() if lpips_loss is not None else None
         if not math.isfinite(loss_value):
             print("Loss is {}, stopping training".format(loss_value))
             sys.exit(1)
@@ -50,38 +70,41 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
 
         model_without_ddp.update_ema()
 
-        metric_logger.update(loss=loss_value)
+        metric_logger.update(l2_loss=l2_loss_value)
+        if lpips_loss is not None:
+            metric_logger.update(lpips_loss=lpips_loss_value)
         lr = optimizer.param_groups[0]["lr"]
         metric_logger.update(lr=lr)
 
-        loss_value_reduce = misc.all_reduce_mean(loss_value)
+        l2_loss_value_reduce = misc.all_reduce_mean(l2_loss_value)
+        lpips_loss_value_reduce = misc.all_reduce_mean(lpips_loss_value) if lpips_loss is not None else None
 
-        if log_writer is not None:
-            # Use epoch_1000x as the x-axis in TensorBoard to calibrate curves.
-            epoch_1000x = int((data_iter_step / len(data_loader) + epoch) * 1000)
-            if data_iter_step % args.log_freq == 0:
-                log_writer.add_scalar('train_loss', loss_value_reduce, epoch_1000x)
-                log_writer.add_scalar('lr', lr, epoch_1000x)
+        if misc.is_main_process() and data_iter_step % args.log_freq == 0:
+            step = int((data_iter_step / len(data_loader) + epoch) * 1000)
+            log_dict = {'train_loss': l2_loss_value_reduce, 'lr': lr}
+            if lpips_loss is not None:
+                log_dict['lpips_loss'] = lpips_loss_value_reduce
+            wandb.log(log_dict, step=step)
 
 
-def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
+def evaluate(model_without_ddp, encoder, data_loader_eval, args, epoch):
 
     model_without_ddp.eval()
     world_size = misc.get_world_size()
     local_rank = misc.get_rank()
-    num_steps = args.num_images // (batch_size * world_size) + 1
+    device = torch.device('cuda')
 
-    # Construct the folder name for saving generated images.
+    # Construct the folder name for saving reconstructed images
     save_folder = os.path.join(
         args.output_dir,
-        "{}-steps{}-cfg{}-interval{}-{}-image{}-res{}".format(
+        "recon-{}-steps{}-cfg{}-interval{}-{}-epoch{}-res{}".format(
             model_without_ddp.method, model_without_ddp.steps, model_without_ddp.cfg_scale,
-            model_without_ddp.cfg_interval[0], model_without_ddp.cfg_interval[1], args.num_images, args.img_size
+            model_without_ddp.cfg_interval[0], model_without_ddp.cfg_interval[1], epoch, args.img_size
         )
     )
     print("Save to:", save_folder)
-    if misc.get_rank() == 0 and not os.path.exists(save_folder):
-        os.makedirs(save_folder)
+    if misc.get_rank() == 0:
+        os.makedirs(save_folder, exist_ok=True)
 
     # switch to ema params, hard-coded to be the first one
     model_state_dict = copy.deepcopy(model_without_ddp.state_dict())
@@ -92,37 +115,85 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
     print("Switch to ema")
     model_without_ddp.load_state_dict(ema_state_dict)
 
-    # ensure that the number of images per class is equal.
-    class_num = args.class_num
-    assert args.num_images % class_num == 0, "Number of images per class must be the same"
-    class_label_gen_world = np.arange(0, class_num).repeat(args.num_images // class_num)
-    class_label_gen_world = np.hstack([class_label_gen_world, np.zeros(50000)])
+    # Initialize metrics
+    lpips_fn = LPIPS().to(device).eval()
 
-    for i in range(num_steps):
-        print("Generation step {}/{}".format(i, num_steps))
+    # Store per-sample metrics (not batch means)
+    psnr_values = []
+    lpips_values = []
+    ssim_values = []
+    sample_count = 0
 
-        start_idx = world_size * batch_size * i + local_rank * batch_size
-        end_idx = start_idx + batch_size
-        labels_gen = class_label_gen_world[start_idx:end_idx]
-        labels_gen = torch.Tensor(labels_gen).long().cuda()
+    # For visualization: collect a few samples on rank 0
+    num_vis_samples = 8
+    vis_originals = []
+    vis_recons = []
+
+    # Track global image index for distributed saving
+    local_img_count = 0  # images processed by this GPU so far
+
+    torch.distributed.barrier()
+
+    for batch_idx, (images, labels) in enumerate(data_loader_eval):
+
+        print("Reconstruction step {}/{}".format(batch_idx, len(data_loader_eval)))
+
+        images = images.cuda().float() / 255.0  # [0, 1]
+        labels = labels.cuda()
 
         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-            sampled_images = model_without_ddp.generate(labels_gen)
+            if args.use_encoder:
+                latents = encoder(images)  # encoder expects [0, 1]
+            else:
+                latents = None
+            recon_images = model_without_ddp.generate(labels, latents)  # returns [-1, 1]
 
-        torch.distributed.barrier()
+        # convert recon to [0, 1] for consistent metric computation
+        recon_01 = (recon_images.float() + 1) / 2  # [-1, 1] -> [0, 1]
+        recon_01 = recon_01.clamp(0, 1)
 
-        # denormalize images
-        sampled_images = (sampled_images + 1) / 2
-        sampled_images = sampled_images.detach().cpu()
+        # compute PSNR on [0, 1] range (per-sample, not batch mean)
+        mse = ((images - recon_01) ** 2).mean(dim=(1, 2, 3))
+        psnr = 10 * torch.log10(1.0 / mse.clamp(min=1e-10))  # per-sample PSNR
+        psnr_values.append(psnr)
 
-        # distributed save images
-        for b_id in range(sampled_images.size(0)):
-            img_id = i * sampled_images.size(0) * world_size + local_rank * sampled_images.size(0) + b_id
+        # compute LPIPS (expects [-1, 1] range)
+        images_lpips = images * 2 - 1  # [0, 1] -> [-1, 1]
+        recon_lpips = recon_01 * 2 - 1  # [0, 1] -> [-1, 1]
+        with torch.no_grad():
+            lpips_val = lpips_fn(images_lpips, recon_lpips).squeeze()  # per-sample LPIPS
+        lpips_values.append(lpips_val)
+
+        # compute SSIM on [0, 1] range (per-sample)
+        ssim_val = structural_similarity_index_measure(
+            preds=recon_01, target=images, data_range=1.0, reduction="none"
+        )
+        ssim_values.append(ssim_val)
+
+        sample_count += images.size(0)
+
+        # collect visualization samples (only on rank 0)
+        if local_rank == 0:
+            n_collected = sum(t.size(0) for t in vis_originals)
+            if n_collected < num_vis_samples:
+                n_to_add = min(num_vis_samples - n_collected, images.size(0))
+                vis_originals.append(images[:n_to_add].detach().cpu())
+                vis_recons.append(recon_01[:n_to_add].detach().cpu())
+
+        # denormalize for saving [0, 1]
+        recon_save = recon_01.detach().cpu()
+
+        # distributed save images: DistributedSampler interleaves indices
+        # GPU 0 gets indices 0, 2, 4, ... and GPU 1 gets indices 1, 3, 5, ...
+        # So global_img_id = local_img_count * world_size + local_rank
+        for b_id in range(recon_save.size(0)):
+            img_id = (local_img_count + b_id) * world_size + local_rank
             if img_id >= args.num_images:
                 break
-            gen_img = np.round(np.clip(sampled_images[b_id].numpy().transpose([1, 2, 0]) * 255, 0, 255))
-            gen_img = gen_img.astype(np.uint8)[:, :, ::-1]
-            cv2.imwrite(os.path.join(save_folder, '{}.png'.format(str(img_id).zfill(5))), gen_img)
+            recon_img = np.round(np.clip(recon_save[b_id].numpy().transpose([1, 2, 0]) * 255, 0, 255))
+            recon_img = recon_img.astype(np.uint8)[:, :, ::-1]
+            cv2.imwrite(os.path.join(save_folder, '{}.png'.format(str(img_id).zfill(5))), recon_img)
+        local_img_count += recon_save.size(0)
 
     torch.distributed.barrier()
 
@@ -130,31 +201,59 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
     print("Switch back from ema")
     model_without_ddp.load_state_dict(model_state_dict)
 
-    # compute FID and IS
-    if log_writer is not None:
-        if args.img_size == 256:
-            fid_statistics_file = 'fid_stats/jit_in256_stats.npz'
-        elif args.img_size == 512:
-            fid_statistics_file = 'fid_stats/jit_in512_stats.npz'
-        else:
-            raise NotImplementedError
+    # aggregate metrics correctly: concat all per-sample values, then mean
+    psnr_all = torch.cat(psnr_values)
+    lpips_all = torch.cat(lpips_values)
+    ssim_all = torch.cat(ssim_values)
+
+    # compute sum and count for proper weighted average across GPUs
+    psnr_sum = psnr_all.sum()
+    lpips_sum = lpips_all.sum()
+    ssim_sum = ssim_all.sum()
+    count_tensor = torch.tensor(sample_count, device=device, dtype=torch.float32)
+
+    torch.distributed.all_reduce(psnr_sum, op=torch.distributed.ReduceOp.SUM)
+    torch.distributed.all_reduce(lpips_sum, op=torch.distributed.ReduceOp.SUM)
+    torch.distributed.all_reduce(ssim_sum, op=torch.distributed.ReduceOp.SUM)
+    torch.distributed.all_reduce(count_tensor, op=torch.distributed.ReduceOp.SUM)
+
+    avg_psnr = (psnr_sum / count_tensor).item()
+    avg_lpips = (lpips_sum / count_tensor).item()
+    avg_ssim = (ssim_sum / count_tensor).item()
+
+    # compute FID (only on main process)
+    if misc.is_main_process():
         metrics_dict = torch_fidelity.calculate_metrics(
-            input1=save_folder,
-            input2=None,
-            fid_statistics_file=fid_statistics_file,
-            cuda=True,
-            isc=True,
-            fid=True,
-            kid=False,
-            prc=False,
-            verbose=False,
+            input1=save_folder, input2=args.ref_data_path,
+            cuda=True, isc=False, fid=True, kid=False, prc=False, verbose=False,
         )
         fid = metrics_dict['frechet_inception_distance']
-        inception_score = metrics_dict['inception_score_mean']
-        postfix = "_cfg{}_res{}".format(model_without_ddp.cfg_scale, args.img_size)
-        log_writer.add_scalar('fid{}'.format(postfix), fid, epoch)
-        log_writer.add_scalar('is{}'.format(postfix), inception_score, epoch)
-        print("FID: {:.4f}, Inception Score: {:.4f}".format(fid, inception_score))
-        shutil.rmtree(save_folder)
+
+        if not args.evaluate_gen:
+            # create visualization: original vs reconstructed side by side
+            vis_images = []
+            if vis_originals and vis_recons:
+                orig_cat = torch.cat(vis_originals, dim=0)[:num_vis_samples]
+                recon_cat = torch.cat(vis_recons, dim=0)[:num_vis_samples]
+                for i in range(orig_cat.size(0)):
+                    # convert to numpy HWC uint8
+                    orig_np = (orig_cat[i].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+                    recon_np = (recon_cat[i].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+                    # concatenate side by side (original | reconstructed)
+                    concat_img = np.concatenate([orig_np, recon_np], axis=1)
+                    vis_images.append(wandb.Image(concat_img, caption=f"Sample {i}: Original | Recon"))
+
+            wandb.log({
+                'recon_fid': fid,
+                'recon_psnr': avg_psnr,
+                'recon_lpips': avg_lpips,
+                'recon_ssim': avg_ssim,
+                'recon_samples': vis_images,
+                'epoch': epoch
+            })
+            shutil.rmtree(save_folder)
+            
+        print("FID: {:.4f}, PSNR: {:.2f} dB, LPIPS: {:.4f}, SSIM: {:.4f}".format(fid, avg_psnr, avg_lpips, avg_ssim))
+        
 
     torch.distributed.barrier()
