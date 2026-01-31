@@ -180,6 +180,198 @@ class FinalLayer(nn.Module):
         return x
 
 
+class ConvFinalLayer(nn.Module):
+    """
+    Convolutional final layer with PixelShuffle upsampling.
+    Conv -> GELU -> PixelShuffle -> Conv -> PixelShuffle
+    """
+    def __init__(self, hidden_size, patch_size, out_channels, mid_channels=256):
+        super().__init__()
+        self.patch_size = patch_size
+        self.out_channels = out_channels
+        
+        # Determine upscale factors based on patch_size
+        # patch_size=16: 4x4=16, patch_size=32: 4x8=32
+        if patch_size == 16:
+            self.up1, self.up2 = 4, 4
+        elif patch_size == 32:
+            self.up1, self.up2 = 4, 8
+        else:
+            # General case: try to factorize
+            import math
+            sqrt = int(math.sqrt(patch_size))
+            if sqrt * sqrt == patch_size:
+                self.up1, self.up2 = sqrt, sqrt
+            else:
+                self.up1, self.up2 = 4, patch_size // 4
+        
+        # AdaLN modulation
+        self.norm_final = RMSNorm(hidden_size)
+        self.adaLN_modulation = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hidden_size, 2 * hidden_size, bias=True)
+        )
+        
+        # Project to conv channels
+        self.proj_in = nn.Linear(hidden_size, mid_channels, bias=True)
+        
+        # Conv -> GELU -> PixelShuffle(up1) -> Conv -> PixelShuffle(up2)
+        self.conv1 = nn.Conv2d(mid_channels, mid_channels * self.up1 * self.up1, 3, padding=1)
+        self.shuffle1 = nn.PixelShuffle(self.up1)
+        self.conv2 = nn.Conv2d(mid_channels, out_channels * self.up2 * self.up2, 3, padding=1)
+        self.shuffle2 = nn.PixelShuffle(self.up2)
+        self.act = nn.GELU()
+
+    def forward(self, x, c):
+        B, N, _ = x.shape
+        H = W = int(N ** 0.5)
+        P = self.patch_size
+        
+        # AdaLN modulation
+        shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)
+        x = modulate(self.norm_final(x), shift, scale)
+        
+        # Project and reshape to 2D
+        x = self.proj_in(x)  # (B, N, mid_channels)
+        x = x.transpose(1, 2).reshape(B, -1, H, W)  # (B, mid_channels, H, W)
+        
+        # Conv -> GELU -> PixelShuffle -> Conv -> PixelShuffle
+        x = self.shuffle1(self.act(self.conv1(x)))  # (B, mid_channels, H*up1, W*up1)
+        x = self.shuffle2(self.conv2(x))  # (B, out_channels, H*P, W*P)
+        
+        # Reshape to patch sequence format: (B, N, P*P*C)
+        x = x.reshape(B, self.out_channels, H, P, W, P)
+        x = x.permute(0, 2, 4, 3, 5, 1)  # (B, H, W, P, P, C)
+        x = x.reshape(B, N, P * P * self.out_channels)
+        
+        return x
+
+
+class ResBlock(nn.Module):
+    """Residual block with two convolutions."""
+    def __init__(self, channels):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1)
+        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1)
+        self.act = nn.SiLU()
+
+    def forward(self, x):
+        return x + self.conv2(self.act(self.conv1(x)))
+
+
+class NeuralFieldFinalLayer(nn.Module):
+    """
+    Neural field decoding head following INFD/CLIF approach.
+    
+    For each output pixel:
+    1. Look up nearest patch feature (nearest neighbor)
+    2. Compute relative coordinate within the patch
+    3. Apply Fourier encoding to relative coordinate
+    4. Concatenate [feat, rel_coord_encoded] and decode with conv
+    
+    Reference: Image Neural Field Diffusion Models (https://arxiv.org/abs/2406.07480)
+    """
+    def __init__(self, hidden_size, patch_size, out_channels, feat_channels=256, 
+                 coord_dim=32, coord_w_max=16, num_res_blocks=2):
+        super().__init__()
+        self.patch_size = patch_size
+        self.out_channels = out_channels
+        self.coord_dim = coord_dim
+        self.coord_w_max = coord_w_max
+        
+        # AdaLN modulation
+        self.norm_final = RMSNorm(hidden_size)
+        self.adaLN_modulation = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hidden_size, 2 * hidden_size, bias=True)
+        )
+        
+        # Project to feature channels
+        self.proj_in = nn.Linear(hidden_size, feat_channels, bias=True)
+        
+        # Precompute relative coordinates within a patch (range [-0.5, 0.5])
+        self.register_buffer('rel_coord', self._make_rel_coord(patch_size))
+        
+        # Precompute Fourier frequency weights
+        self.register_buffer('freq_w', torch.exp(torch.linspace(0, math.log(coord_w_max), coord_dim // 2)))
+        
+        # CLIF-style renderer: feat + coord_encoded -> RGB
+        coord_encoded_dim = 2 * coord_dim  # 2D coord, each with coord_dim
+        in_channels = feat_channels + coord_encoded_dim
+        self.conv_in = nn.Conv2d(in_channels, feat_channels, 3, padding=1)
+        self.res_blocks = nn.ModuleList([ResBlock(feat_channels) for _ in range(num_res_blocks)])
+        self.conv_out = nn.Conv2d(feat_channels, out_channels, 3, padding=1)
+        self.act = nn.SiLU()
+
+    def _make_rel_coord(self, patch_size):
+        """
+        Create relative coordinates within a patch.
+        Each pixel's relative position to its patch center, in range [-0.5, 0.5].
+        """
+        # Pixel centers within patch, normalized to [-0.5, 0.5]
+        coords = (torch.arange(patch_size) + 0.5) / patch_size - 0.5
+        grid_y, grid_x = torch.meshgrid(coords, coords, indexing='ij')
+        rel_coord = torch.stack([grid_y, grid_x], dim=-1)  # (P, P, 2)
+        return rel_coord
+
+    def forward(self, x, c):
+        """
+        Args:
+            x: (B, N, hidden_size) - sequence of patch tokens
+            c: (B, hidden_size) - conditioning vector
+        Returns:
+            (B, N, patch_size * patch_size * out_channels)
+        """
+        B, N, _ = x.shape
+        H = W = int(N ** 0.5)
+        P = self.patch_size
+        
+        # AdaLN modulation
+        shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)
+        x = modulate(self.norm_final(x), shift, scale)
+        
+        # Project to feature channels
+        x = self.proj_in(x)  # (B, N, C)
+        
+        # Reshape to 2D: (B, H, W, C)
+        x = x.reshape(B, H, W, -1)
+        
+        # Nearest neighbor: repeat each patch feature for all pixels in patch
+        # (B, H, W, C) -> (B, H, 1, W, 1, C) -> (B, H, P, W, P, C)
+        x = x.unsqueeze(2).unsqueeze(4).expand(B, H, P, W, P, -1)
+        x = x.reshape(B, H * P, W * P, -1)  # (B, H*P, W*P, C)
+        
+        # Tile relative coordinates for all patches
+        # (P, P, 2) -> (H*P, W*P, 2)
+        rel_coord = self.rel_coord.unsqueeze(0).unsqueeze(2)  # (1, P, 1, P, 2)
+        rel_coord = rel_coord.expand(H, P, W, P, 2).reshape(H * P, W * P, 2)
+        
+        # Fourier encode relative coordinates using precomputed weights
+        # rel_coord: (H*P, W*P, 2), freq_w: (coord_dim//2,)
+        rel_coord_w = (rel_coord.unsqueeze(-1) * self.freq_w).view(H * P, W * P, -1)
+        rel_coord_enc = torch.cat([torch.cos(math.pi * rel_coord_w), torch.sin(math.pi * rel_coord_w)], dim=-1)
+        rel_coord_enc = rel_coord_enc.unsqueeze(0).expand(B, -1, -1, -1)  # (B, H*P, W*P, coord_dim*2)
+        
+        # Concatenate features and encoded coordinates
+        x = torch.cat([x, rel_coord_enc], dim=-1)  # (B, H*P, W*P, C + coord_dim*2)
+        
+        # Permute to conv format: (B, C, H*P, W*P)
+        x = x.permute(0, 3, 1, 2)
+        
+        # Conv processing
+        x = self.act(self.conv_in(x))
+        for block in self.res_blocks:
+            x = block(x)
+        x = self.conv_out(x)  # (B, out_channels, H*P, W*P)
+        
+        # Reshape to patch sequence format: (B, N, P*P*C)
+        x = x.reshape(B, self.out_channels, H, P, W, P)
+        x = x.permute(0, 2, 4, 3, 5, 1)  # (B, H, W, P, P, C)
+        x = x.reshape(B, N, P * P * self.out_channels)
+        
+        return x
+
+
 class JiTBlock(nn.Module):
     def __init__(self, hidden_size, num_heads, mlp_ratio=4.0, attn_drop=0.0, proj_drop=0.0):
         super().__init__()
@@ -225,6 +417,11 @@ class JiT(nn.Module):
         latents_dim=4096,
         axes_dim=[32, 32],
         pt_seq_len=[16, 16],
+        final_layer_type='linear',  # 'linear', 'conv', or 'neural_field'
+        nf_feat_channels=256,
+        nf_coord_dim=32,
+        nf_coord_w_max=16,
+        nf_num_res_blocks=2,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -237,6 +434,7 @@ class JiT(nn.Module):
         self.in_context_start = in_context_start
         self.num_classes = num_classes
         self.latents_len = latents_len
+        self.final_layer_type = final_layer_type
 
         # time and class embed
         self.t_embedder = TimestepEmbedder(hidden_size)
@@ -284,8 +482,20 @@ class JiT(nn.Module):
             for i in range(depth)
         ])
 
-        # linear predict
-        self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
+        # final prediction layer
+        if final_layer_type == 'neural_field':
+            self.final_layer = NeuralFieldFinalLayer(
+                hidden_size, patch_size, self.out_channels,
+                feat_channels=nf_feat_channels, coord_dim=nf_coord_dim,
+                coord_w_max=nf_coord_w_max, num_res_blocks=nf_num_res_blocks
+            )
+        elif final_layer_type == 'conv':
+            self.final_layer = ConvFinalLayer(
+                hidden_size, patch_size, self.out_channels,
+                mid_channels=nf_feat_channels
+            )
+        else:  # linear
+            self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
 
         self.initialize_weights()
 
@@ -328,8 +538,15 @@ class JiT(nn.Module):
         nn.init.constant_(self.final_layer.adaLN_modulation[-1].weight, 0)
         nn.init.constant_(self.final_layer.adaLN_modulation[-1].bias, 0)
 
-        nn.init.constant_(self.final_layer.linear.weight, 0)
-        nn.init.constant_(self.final_layer.linear.bias, 0)
+        if self.final_layer_type == 'neural_field':
+            nn.init.constant_(self.final_layer.conv_out.weight, 0)
+            nn.init.constant_(self.final_layer.conv_out.bias, 0)
+        elif self.final_layer_type == 'conv':
+            nn.init.constant_(self.final_layer.conv2.weight, 0)
+            nn.init.constant_(self.final_layer.conv2.bias, 0)
+        else:  # linear
+            nn.init.constant_(self.final_layer.linear.weight, 0)
+            nn.init.constant_(self.final_layer.linear.bias, 0)
 
     def unpatchify(self, x, p):
         """
@@ -407,6 +624,60 @@ def JiT_H_32(**kwargs):
                bottleneck_dim=256, in_context_len=32, in_context_start=10, patch_size=32, **kwargs)
 
 
+# Conv variants - use ConvFinalLayer with PixelShuffle
+def JiT_B_16_Conv(**kwargs):
+    return JiT(depth=12, hidden_size=768, num_heads=12,
+               bottleneck_dim=128, in_context_len=32, in_context_start=4, patch_size=16,
+               final_layer_type='conv', nf_feat_channels=256, **kwargs)
+
+def JiT_B_32_Conv(**kwargs):
+    return JiT(depth=12, hidden_size=768, num_heads=12,
+               bottleneck_dim=128, in_context_len=32, in_context_start=4, patch_size=32,
+               final_layer_type='conv', nf_feat_channels=256, **kwargs)
+
+def JiT_L_16_Conv(**kwargs):
+    return JiT(depth=24, hidden_size=1024, num_heads=16,
+               bottleneck_dim=128, in_context_len=32, in_context_start=8, patch_size=16,
+               final_layer_type='conv', nf_feat_channels=256, **kwargs)
+
+def JiT_L_32_Conv(**kwargs):
+    return JiT(depth=24, hidden_size=1024, num_heads=16,
+               bottleneck_dim=128, in_context_len=32, in_context_start=8, patch_size=32,
+               final_layer_type='conv', nf_feat_channels=256, **kwargs)
+
+
+# Neural Field variants - use NeuralFieldFinalLayer for better fine-grained detail
+def JiT_B_16_NF(**kwargs):
+    return JiT(depth=12, hidden_size=768, num_heads=12,
+               bottleneck_dim=128, in_context_len=32, in_context_start=4, patch_size=16,
+               final_layer_type='neural_field', nf_feat_channels=256, nf_num_res_blocks=2, **kwargs)
+
+def JiT_B_32_NF(**kwargs):
+    return JiT(depth=12, hidden_size=768, num_heads=12,
+               bottleneck_dim=128, in_context_len=32, in_context_start=4, patch_size=32,
+               final_layer_type='neural_field', nf_feat_channels=256, nf_num_res_blocks=2, **kwargs)
+
+def JiT_L_16_NF(**kwargs):
+    return JiT(depth=24, hidden_size=1024, num_heads=16,
+               bottleneck_dim=128, in_context_len=32, in_context_start=8, patch_size=16,
+               final_layer_type='neural_field', nf_feat_channels=256, nf_num_res_blocks=2, **kwargs)
+
+def JiT_L_32_NF(**kwargs):
+    return JiT(depth=24, hidden_size=1024, num_heads=16,
+               bottleneck_dim=128, in_context_len=32, in_context_start=8, patch_size=32,
+               final_layer_type='neural_field', nf_feat_channels=256, nf_num_res_blocks=2, **kwargs)
+
+def JiT_H_16_NF(**kwargs):
+    return JiT(depth=32, hidden_size=1280, num_heads=16,
+               bottleneck_dim=256, in_context_len=32, in_context_start=10, patch_size=16,
+               final_layer_type='neural_field', nf_feat_channels=384, nf_num_res_blocks=2, **kwargs)
+
+def JiT_H_32_NF(**kwargs):
+    return JiT(depth=32, hidden_size=1280, num_heads=16,
+               bottleneck_dim=256, in_context_len=32, in_context_start=10, patch_size=32,
+               final_layer_type='neural_field', nf_feat_channels=384, nf_num_res_blocks=2, **kwargs)
+
+
 JiT_models = {
     'JiT-B/16': JiT_B_16,
     'JiT-B/32': JiT_B_32,
@@ -414,4 +685,16 @@ JiT_models = {
     'JiT-L/32': JiT_L_32,
     'JiT-H/16': JiT_H_16,
     'JiT-H/32': JiT_H_32,
+    # Conv variants
+    'JiT-B/16-Conv': JiT_B_16_Conv,
+    'JiT-B/32-Conv': JiT_B_32_Conv,
+    'JiT-L/16-Conv': JiT_L_16_Conv,
+    'JiT-L/32-Conv': JiT_L_32_Conv,
+    # Neural field variants
+    'JiT-B/16-NF': JiT_B_16_NF,
+    'JiT-B/32-NF': JiT_B_32_NF,
+    'JiT-L/16-NF': JiT_L_16_NF,
+    'JiT-L/32-NF': JiT_L_32_NF,
+    'JiT-H/16-NF': JiT_H_16_NF,
+    'JiT-H/32-NF': JiT_H_32_NF,
 }

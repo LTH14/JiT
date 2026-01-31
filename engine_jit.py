@@ -52,12 +52,13 @@ def train_one_epoch(model, model_without_ddp, encoder, data_loader, optimizer, d
         labels = labels.to(device, non_blocking=True)
 
         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-            l2_loss, lpips_loss = model(x, labels, latents)
+            l2_loss, lpips_loss, freq_loss = model(x, labels, latents)
 
-        loss = l2_loss + args.lpips_weight * lpips_loss
+        loss = l2_loss + args.lpips_weight * lpips_loss + args.freq_weight * freq_loss
         loss_value = loss.item()
         l2_loss_value = l2_loss.item()
-        lpips_loss_value = lpips_loss.item() if lpips_loss is not None else None
+        lpips_loss_value = lpips_loss.item()
+        freq_loss_value = freq_loss.item()
         if not math.isfinite(loss_value):
             print("Loss is {}, stopping training".format(loss_value))
             sys.exit(1)
@@ -71,19 +72,24 @@ def train_one_epoch(model, model_without_ddp, encoder, data_loader, optimizer, d
         model_without_ddp.update_ema()
 
         metric_logger.update(l2_loss=l2_loss_value)
-        if lpips_loss is not None:
+        if args.lpips_weight > 0:
             metric_logger.update(lpips_loss=lpips_loss_value)
+        if args.freq_weight > 0:
+            metric_logger.update(freq_loss=freq_loss_value)
         lr = optimizer.param_groups[0]["lr"]
         metric_logger.update(lr=lr)
 
         l2_loss_value_reduce = misc.all_reduce_mean(l2_loss_value)
-        lpips_loss_value_reduce = misc.all_reduce_mean(lpips_loss_value) if lpips_loss is not None else None
+        lpips_loss_value_reduce = misc.all_reduce_mean(lpips_loss_value) if args.lpips_weight > 0 else None
+        freq_loss_value_reduce = misc.all_reduce_mean(freq_loss_value) if args.freq_weight > 0 else None
 
         if misc.is_main_process() and data_iter_step % args.log_freq == 0:
             step = int((data_iter_step / len(data_loader) + epoch) * 1000)
             log_dict = {'train_loss': l2_loss_value_reduce, 'lr': lr}
-            if lpips_loss is not None:
+            if lpips_loss_value_reduce is not None:
                 log_dict['lpips_loss'] = lpips_loss_value_reduce
+            if freq_loss_value_reduce is not None:
+                log_dict['freq_loss'] = freq_loss_value_reduce
             wandb.log(log_dict, step=step)
 
 

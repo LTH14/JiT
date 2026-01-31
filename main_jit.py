@@ -54,6 +54,8 @@ def get_args_parser():
                         help='The first ema to track. Use the first ema for sampling by default.')
     parser.add_argument('--ema_decay2', type=float, default=None,
                         help='The second ema to track')
+    parser.add_argument('--time_sampler', default='logitnormal', type=str, choices=['logitnormal', 'uniform'],
+                        help='Time sampling distribution (logitnormal or uniform)')
     parser.add_argument('--P_mean', default=-0.8, type=float)
     parser.add_argument('--P_std', default=0.8, type=float)
     parser.add_argument('--noise_scale', default=1.0, type=float)
@@ -140,6 +142,10 @@ def get_args_parser():
                         help='Dimension of the latents')
     parser.add_argument('--lpips_weight', default=0.0, type=float,
                         help='Weight for the perceptual loss')
+    parser.add_argument('--freq_weight', default=0.0, type=float,
+                        help='Weight for frequency domain loss (high-freq details)')
+    parser.add_argument('--freq_quality', default=85, type=int,
+                        help='JPEG quality for DCT freq loss weighting (1-100, higher=more high-freq weight)')
     return parser
 
 
